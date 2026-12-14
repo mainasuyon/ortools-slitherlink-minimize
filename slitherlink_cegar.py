@@ -113,11 +113,41 @@ def solve_board(board: Board, forbidden=None, time_limit: float = 60.0):
     raise RuntimeError("時間切れ(判定不能)")
 
 
-def find_other(board: Board, S: set, T: frozenset):
+def find_other_old(board: Board, S: set, T: frozenset):
     """Sのヒントだけを付けた盤面で、輪T以外の解を探す。なければNone。"""
     masked = [[clue if (j, i) in S else '.' for i, clue in enumerate(row)]
               for j, row in enumerate(board)]
     return solve_board(masked, forbidden=T)
+
+
+def find_other(board, S, T, cand, clue_of, time_limit=10.0):
+    masked = [[c if (j, i) in S else '.' for i, c in enumerate(row)]
+              for j, row in enumerate(board)]
+    model, edge = build_model(masked)
+    model.Add(sum(link(edge, k[:2], k[2:]) for k in T) <= len(T) - 1)
+    diffs = []
+    for (j, i) in cand:
+        if (j, i) in S:
+            continue                      # Sのマスは食い違えない
+        cnt = sum(link(edge, p, q) for p, q in cell_sides(j, i))
+        d = model.NewBoolVar("")
+        model.Add(cnt != clue_of[(j, i)]).OnlyEnforceIf(d)
+        model.Add(cnt == clue_of[(j, i)]).OnlyEnforceIf(d.Not())
+        diffs.append(d)
+    model.Minimize(sum(diffs))
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = time_limit
+    status = solver.Solve(model)
+    if status == cp_model.INFEASIBLE:
+        return None
+    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return used_edges(solver, edge)
+    raise RuntimeError("時間切れ(判定不能)")
+
+
+
+
+
 
 
 def cell_count(es: frozenset, j: int, i: int) -> int:
@@ -130,6 +160,7 @@ def solve_master(cand: list, cuts: list) -> set:
     """cuts(各々『このうちどれかは残す』)をすべて満たす、最小のヒント集合。"""
     model = cp_model.CpModel()
     keep = {c: model.NewBoolVar(f"keep{c[0]}_{c[1]}") for c in cand}
+#    print(cuts)
     for D in cuts:
         model.AddBoolOr([keep[c] for c in D])
     model.Minimize(sum(keep.values()))
@@ -137,6 +168,7 @@ def solve_master(cand: list, cuts: list) -> set:
     status = solver.Solve(model)
     if status != cp_model.OPTIMAL:
         raise RuntimeError("マスターが最適解を返しませんでした")
+#    print({c for c in cand if solver.Value(keep[c])})
     return {c for c in cand if solver.Value(keep[c])}
 
 
@@ -149,7 +181,8 @@ def cegar(board: Board, verbose: bool = True):
     T = solve_board(board)
     if T is None:
         raise ValueError("元の盤面に解がありません")
-    if find_other(board, set(cand), T) is not None:
+#    if find_other(board, set(cand), T) is not None:
+    if find_other(board, set(cand), T,cand,clue_of,10.0) is not None:
         raise ValueError("元の盤面が唯一解ではありません")
 
     cuts = []
@@ -157,13 +190,16 @@ def cegar(board: Board, verbose: bool = True):
     while True:
         it += 1
         S = solve_master(cand, cuts)            # 1. 残すヒントを選ぶ
-        X = find_other(board, S, T)             # 2. 別解があるか調べる
+#        X = find_other(board, S, T)             # 2. 別解があるか調べる
+        X = find_other(board, S, T,cand,clue_of,10.0)             # 2. 別解があるか調べる
+
         if X is None:
             if verbose:
                 print(f"周回{it}: S={len(S)}個で別解なし → 最小")
             return S, it
         # 3. Xが食い違うマスの集合D(Sとは重ならない)を、条件として足す
         D = [c for c in cand if cell_count(X, *c) != clue_of[c]]
+#        print(D)
         assert D and not (set(D) & S), "Dが空: 元の盤面が唯一解でない可能性"
         cuts.append(D)
         if verbose:
@@ -174,6 +210,7 @@ def cegar(board: Board, verbose: bool = True):
 def main(path: str) -> None:
     board = read_board(path)
     try:
+#        print(len(S))
         S, it = cegar(board)
     except ValueError as e:
         sys.exit(str(e))
